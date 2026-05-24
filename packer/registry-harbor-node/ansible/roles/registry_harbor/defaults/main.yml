@@ -1,0 +1,8 @@
+---
+# registry_harbor role defaults
+registry_harbor_version: "2.14.4"
+registry_cosign_version: "2.4.3"
+registry_docker_channel: "stable"
+registry_harbor_group: registry
+registry_harbor_identity_dir: /etc/nexus-registry
+registry_harbor_install_dir: /opt/harbor

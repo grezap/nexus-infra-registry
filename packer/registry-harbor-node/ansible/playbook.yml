@@ -1,0 +1,24 @@
+---
+# registry-harbor-node -- Ansible playbook (local, Packer ansible-local).
+# Per-engine template: Docker CE + docker compose + Harbor offline installer +
+# cosign for the HA Harbor application nodes (registry-1/2).
+
+- name: Configure registry-harbor-node template (Phase 0.L.4)
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    target_user: "{{ target_user | default('nexusadmin') }}"
+    registry_harbor_version: "{{ registry_harbor_version | default('2.14.4') }}"
+    registry_cosign_version: "{{ registry_cosign_version | default('2.4.3') }}"
+    registry_docker_channel: "{{ registry_docker_channel | default('stable') }}"
+
+  roles:
+    - nexus_identity
+    - nexus_network
+    - nexus_firewall
+    - nexus_observability
+    - registry_firstboot
+    - registry_harbor

@@ -1,0 +1,6 @@
+---
+# registry_pg role defaults
+registry_pg_version: 17
+registry_pg_user: postgres
+registry_pg_group: postgres
+registry_pg_identity_dir: /etc/nexus-registry-pg

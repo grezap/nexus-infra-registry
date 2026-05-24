@@ -1,0 +1,22 @@
+---
+# registry-pg-node -- Ansible playbook (local, Packer ansible-local).
+# Per-engine template: PostgreSQL 17 (PGDG) + Redis + keepalived for the Harbor
+# registry datastore (master-replica HA).
+
+- name: Configure registry-pg-node template (Phase 0.L.4)
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: true
+
+  vars:
+    target_user: "{{ target_user | default('nexusadmin') }}"
+    registry_pg_version: "{{ registry_pg_version | default(17) }}"
+
+  roles:
+    - nexus_identity
+    - nexus_network
+    - nexus_firewall
+    - nexus_observability
+    - registry_firstboot
+    - registry_pg

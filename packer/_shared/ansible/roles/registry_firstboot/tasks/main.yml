@@ -1,0 +1,35 @@
+---
+# registry_firstboot -- shared role that installs the registry-tier firstboot
+# script + systemd unit on any per-engine template (registry-harbor-node,
+# registry-pg-node).
+#
+# Ported from nexus-infra-lakehouse's lakehouse_firstboot at Phase 0.L.4 scaffold.
+# The firstboot script (files/registry-node-firstboot.sh) is role-agnostic: it
+# does NIC discovery + IP->hostname mapping across ALL registry-tier IPs
+# (Harbor app .115/.116, registry PG .117/.118) and self-selects the role from
+# its own DHCP IP. Inert IPs on a given clone just don't match + get skipped.
+#
+# The systemd unit gates on the firstboot done-marker so the script runs exactly
+# once per clone.
+
+- name: Install registry-node-firstboot.sh
+  ansible.builtin.copy:
+    src: registry-node-firstboot.sh
+    dest: /usr/local/sbin/registry-node-firstboot.sh
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Install registry-node-firstboot.service systemd unit
+  ansible.builtin.template:
+    src: registry-node-firstboot.service.j2
+    dest: /etc/systemd/system/registry-node-firstboot.service
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Enable registry-node-firstboot.service (runs once on first clone boot)
+  ansible.builtin.systemd:
+    name: registry-node-firstboot.service
+    enabled: true
+    daemon_reload: true

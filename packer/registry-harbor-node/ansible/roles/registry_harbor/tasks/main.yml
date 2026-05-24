@@ -1,0 +1,150 @@
+---
+# registry_harbor role -- install Docker CE + docker compose plugin + the Harbor
+# {{ registry_harbor_version }} offline installer (images baked in) + cosign. The
+# HA Harbor application node (registry-1/2). docker.service + Harbor are delivered
+# DISABLED -- the Terraform harbor-config overlay renders harbor.yml (TLS from
+# Vault PKI, external DB/Redis -> the registry-pg VIP, S3 storage -> MinIO, OIDC
+# -> Vault), starts docker, and runs ./install.sh --with-trivy.
+#
+# Docker install mirrors nexus-infra-swarm-nomad's proven swarm_node pattern
+# (dynamic codename via lsb_release; docker.service disabled at bake).
+
+# ─── Docker CE ────────────────────────────────────────────────────────────
+- name: Install prerequisites for Docker apt repo
+  ansible.builtin.apt:
+    name:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+      - lsb-release
+    state: present
+    update_cache: true
+
+- name: Create /etc/apt/keyrings (modern apt key location)
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    owner: root
+    group: root
+    mode: '0755'
+
+- name: Download Docker GPG key
+  ansible.builtin.shell: |
+    set -euo pipefail
+    curl -fsSL https://download.docker.com/linux/debian/gpg \
+      | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+    chmod 644 /etc/apt/keyrings/docker.gpg
+  args:
+    creates: /etc/apt/keyrings/docker.gpg
+
+- name: Detect Debian codename
+  ansible.builtin.command: lsb_release -cs
+  register: registry_harbor_debian_codename
+  changed_when: false
+
+- name: Add Docker apt repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/docker.list
+    content: >
+      deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg]
+      https://download.docker.com/linux/debian
+      {{ registry_harbor_debian_codename.stdout }} {{ registry_docker_channel }}
+    owner: root
+    group: root
+    mode: '0644'
+
+- name: Install Docker CE + plugins
+  ansible.builtin.apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-buildx-plugin
+      - docker-compose-plugin
+    state: present
+    update_cache: true
+
+- name: Add operator to docker group (run docker without sudo)
+  ansible.builtin.user:
+    name: "{{ target_user }}"
+    groups: docker
+    append: true
+
+- name: Disable docker.service at template stage (harbor-config overlay enables after NIC config)
+  ansible.builtin.systemd:
+    name: docker.service
+    enabled: false
+    state: stopped
+
+# ─── registry group + identity dir ────────────────────────────────────────
+- name: Create the `registry` group (owns the node-identity + TLS dir)
+  ansible.builtin.group:
+    name: "{{ registry_harbor_group }}"
+    system: true
+
+- name: Create nexus-registry directories (identity + TLS)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: "{{ registry_harbor_group }}"
+    mode: '0750'
+  loop:
+    - "{{ registry_harbor_identity_dir }}"
+    - "{{ registry_harbor_identity_dir }}/tls"
+
+# ─── cosign (image signing CLI) ───────────────────────────────────────────
+- name: Install cosign {{ registry_cosign_version }} (sigstore image signing)
+  ansible.builtin.get_url:
+    url: "https://github.com/sigstore/cosign/releases/download/v{{ registry_cosign_version }}/cosign-linux-amd64"
+    dest: /usr/local/bin/cosign
+    owner: root
+    group: root
+    mode: '0755'
+    timeout: 120
+
+# ─── Harbor offline installer (images baked in) ───────────────────────────
+- name: Download the Harbor {{ registry_harbor_version }} offline installer
+  ansible.builtin.get_url:
+    url: "https://github.com/goharbor/harbor/releases/download/v{{ registry_harbor_version }}/harbor-offline-installer-v{{ registry_harbor_version }}.tgz"
+    dest: "/tmp/harbor-offline-installer-v{{ registry_harbor_version }}.tgz"
+    mode: '0644'
+    timeout: 1800
+
+- name: Extract the Harbor offline installer to /opt
+  ansible.builtin.unarchive:
+    src: "/tmp/harbor-offline-installer-v{{ registry_harbor_version }}.tgz"
+    dest: /opt
+    remote_src: true
+    creates: "{{ registry_harbor_install_dir }}/install.sh"
+
+- name: Remove the Harbor installer tarball (already extracted; the image bundle lives under /opt/harbor)
+  ansible.builtin.file:
+    path: "/tmp/harbor-offline-installer-v{{ registry_harbor_version }}.tgz"
+    state: absent
+
+- name: Verify the Harbor offline image bundle is present under /opt/harbor
+  ansible.builtin.shell: |
+    set -euo pipefail
+    ls {{ registry_harbor_install_dir }}/harbor*.tar.gz >/dev/null
+  changed_when: false
+
+# ─── Verify ──────────────────────────────────────────────────────────────
+- name: Verify Docker + cosign + Harbor installer binaries
+  ansible.builtin.command: "{{ item }}"
+  changed_when: false
+  loop:
+    - "/usr/bin/docker --version"
+    - "/usr/local/bin/cosign version"
+
+- name: Verify Harbor installer + template present
+  ansible.builtin.shell: |
+    set -euo pipefail
+    test -s {{ registry_harbor_install_dir }}/install.sh
+    test -s {{ registry_harbor_install_dir }}/harbor.yml.tmpl
+  changed_when: false
+
+- name: Show install summary
+  ansible.builtin.debug:
+    msg: "Docker CE + Harbor {{ registry_harbor_version }} offline installer + cosign {{ registry_cosign_version }} installed; docker.service DISABLED until overlay apply"
