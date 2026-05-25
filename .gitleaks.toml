@@ -1,0 +1,18 @@
+title = "nexus-infra-registry gitleaks config"
+
+# Use gitleaks' full default ruleset...
+[extend]
+useDefault = true
+
+# ...but allowlist the false positives where `curl -u "admin:<VAR>"` references a
+# SHELL/PowerShell variable (the Harbor admin password is read from Vault KV at
+# runtime and interpolated as `$ADMINPW` / `$adminPw` -- there is no literal
+# secret in the repo). A real literal credential (admin:<hex>) would NOT match
+# these patterns (they require a `$` variable reference), so genuine leaks are
+# still caught.
+[allowlist]
+  description = "curl -u admin:<shell/PS variable> -- no literal secret committed"
+  regexTarget = "line"
+  regexes = [
+    '''-u ["']?admin:[`'" ]*\$\{?(ADMINPW|adminPw)\}?''',
+  ]
