@@ -9,7 +9,7 @@ object store), **Trivy** vulnerability scanning, **cosign** image signing, and
 [NexusPlatform](https://github.com/grezap) portfolio; built on the per-cluster
 Terraform state + per-engine Packer template canon.
 
-> Status: **Phase 0.L.4 (Harbor HA) SEALED 2026-05-25** — live-ratified + cold-rebuild-proven (`smoke-0.L.4.ps1` 41/41 GREEN; 7 apply-time transients fixed in source, handbook §3.2; ADR-0036).
+> Status: **Phase 0.L.4 (Harbor HA) SEALED 2026-05-25 — `v0.1.0` tagged 2026-05-26** as part of the 0.L close-out. Live-ratified + cold-rebuild-proven (`smoke-0.L.4.ps1` 41/41 GREEN; 7 apply-time transients fixed in source, handbook §3.2; ADR-0036).
 
 ## Topology (ADR-0036)
 

@@ -6,9 +6,12 @@ NexusPlatform sub-phase tags.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-05-26 — Phase 0.L.4 Harbor HA SEALED + released as part of 0.L close-out
+
 > **Phase 0.L.4 SEALED 2026-05-25** — live-ratified + cold-rebuild-proven
 > (`smoke-0.L.4.ps1` 41/41 GREEN; 7 apply-time transients fixed in source,
-> handbook §3.2).
+> handbook §3.2). Tagged at the 0.L close-out (2026-05-26) alongside
+> `nexus-infra-lakehouse v0.1.0` and `nexus-infra-analytics v0.2.0`.
 
 ### Added — Phase 0.L.4 (Harbor registry HA)
 
