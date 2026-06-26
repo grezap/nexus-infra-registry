@@ -64,7 +64,7 @@ variable "memory_mb" {
 }
 
 variable "vmrun_path" {
-  description = "Absolute path to vmrun.exe."
+  description = "Absolute path to vmrun.exe (non-(x86) post VMware Workstation relocation; feedback_vmrun_path_moved_nonx86)."
   type        = string
-  default     = "C:/Program Files (x86)/VMware/VMware Workstation/vmrun.exe"
+  default     = "C:/Program Files/VMware/VMware Workstation/vmrun.exe"
 }

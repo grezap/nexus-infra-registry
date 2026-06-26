@@ -6,6 +6,40 @@ NexusPlatform sub-phase tags.
 
 ## [Unreleased]
 
+### Changed — 2026-06-26 — v0.8.5 cold-rebuild (CA rollover to the new Vault root)
+
+> The registry tier was re-certed to the **new** Vault root via a from-zero
+> cold-rebuild, folded into the `nexus-cli` v0.8.5 RegistryAdapter build. The tier
+> was operationally broken beforehand: Harbor app down, PostgreSQL replication dead
+> (both nodes primary), and the Vault Agents still on the old root.
+
+- **vmrun_path x86 → non-x86 fix.** Corrected the default in
+  `terraform/envs/registry-harbor/variables.tf` and `terraform/modules/vm/variables.tf`
+  (and the `modules/vm/README.md` table) from
+  `C:/Program Files (x86)/VMware/VMware Workstation/vmrun.exe` to
+  `C:/Program Files/VMware/VMware Workstation/vmrun.exe` — the VMware Workstation
+  relocation trap. The env state held the stale x86 path in `clone_vm`; the destroy
+  provisioner errored non-terminating on the missing x86 binary, then `Remove-Item`
+  cleaned the (powered-off) dirs (the kafka/foundation pattern). The from-zero apply
+  baked the corrected path.
+- **Rebuild sequence.** Powered MinIO up first (Harbor's `s3://harbor` blob backend);
+  graceful in-guest power-off of the 4 registry VMs; `registry-harbor.ps1 destroy`
+  (24 destroyed); `registry-harbor.ps1 apply` with `TF_CLI_ARGS_apply=-parallelism=3`;
+  `smoke-0.L.4.ps1` ALL CHECKS PASSED. Vault Agents re-bootstrapped to the new root from
+  the Jun-19 AppRole sidecars; certs new-root; the bootstrap exit gate passed (docker
+  push + Trivy scan Success + cosign sign/verify + 27 objects in MinIO `s3://harbor`).
+- **Cross-tier transient — MinIO root-password KV drift.** The first apply failed at the
+  harbor-config MinIO bucket step with `mc: The request signature we calculated does not
+  match` — the v0.8.1 Vault greenfield had rotated KV `nexus/lakehouse/minio/root-password`
+  to an orphaned value while the running MinIO kept its build-time root. Resolved by
+  reconciling KV to the running MinIO's actual root (a new KV-v2 version; old retained for
+  rollback; Greg-consented; data-preserving — no MinIO restart). Also pre-reconciled the
+  MinIO `nexus-lakehouse-app` IAM key to current KV (Harbor's S3 credential). Re-ran the
+  apply → Apply complete; both Harbor nodes healthy + Vault OIDC SSO configured.
+- **Result.** Both Harbor and MinIO now on the new Vault root (cross-tier CA split
+  resolved). The tier is the live-verification target for the `nexus-cli` v0.8.5
+  RegistryAdapter (243/243 tests; AOT 28.04 MB).
+
 ## [0.1.0] - 2026-05-26 — Phase 0.L.4 Harbor HA SEALED + released as part of 0.L close-out
 
 > **Phase 0.L.4 SEALED 2026-05-25** — live-ratified + cold-rebuild-proven

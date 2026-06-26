@@ -15,8 +15,13 @@ variable "vm_output_dir_root" {
   default = "H:\\VMS\\NexusPlatform"
 }
 variable "vmrun_path" {
-  type    = string
-  default = "C:/Program Files (x86)/VMware/VMware Workstation/vmrun.exe"
+  type = string
+  # Non-(x86) path: a VMware Workstation upgrade relocated vmrun.exe out of
+  # Program Files (x86); the old x86 default broke clone/power_on + left the
+  # stale path in clone_vm state (feedback_vmrun_path_moved_nonx86 /
+  # feedback_stale_vmrun_path_in_clone_vm_state). Corrected default baked at the
+  # v0.8.5 registry cold-rebuild (CA rollover to the new Vault root).
+  default = "C:/Program Files/VMware/VMware Workstation/vmrun.exe"
 }
 variable "vnet_primary" {
   type    = string
