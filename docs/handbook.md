@@ -115,9 +115,14 @@ Apply graph (per `terraform/envs/registry-harbor/main.tf`):
    (SAN `registry.nexus.lab`) / PG `server.{crt,key}` (SAN `registry-db.nexus.lab`
    + VIP `.119`) + `ca.crt`.
 5. `null_resource.registry_pg_replication` — **connect ethernet1** → PRIMARY PG
-   conf/pg_hba/roles + the `registry` DB + Redis master → REPLICA `pg_basebackup -R`
-   + Redis replica → keepalived (VRRP VIP `.119`, BACKUP+nopreempt, notify_master
-   promotes PG + Redis, notify_backup demotes Redis) → verify replication + VIP.
+   conf/pg_hba/roles + the `registry` DB + Redis master → REPLICA (the
+   **`NEXUS-REGISTRY-HBA` block on BOTH nodes** so a promoted standby admits the
+   Harbor DB user) `pg_basebackup -R` + Redis replica → keepalived (VRRP VIP `.119`,
+   BACKUP+nopreempt, notify_master promotes PG + Redis; notify_backup demotes Redis
+   **AND re-seeds the demoted PG as a streaming standby** via the guarded
+   `nexus-registry-reseed.sh` — 0.L.4.1 fencing hardening) → verify replication + VIP.
+   This makes the nexus-cli `failover-test cluster registry --direction registry-db`
+   a real self-healing one-shot (no split-brain).
 6. `null_resource.harbor_config` — create the MinIO `harbor` bucket (via minio-1)
    → render `harbor.yml` on **registry-1 (seed)** (HTTPS w/ Vault cert, external
    DB → VIP, external Redis → VIP, S3 → MinIO + `ca_bundle`, Trivy) +
@@ -222,13 +227,25 @@ above hits none of them.
 | 6 | Trivy scan + cosign 404: `artifact library/smoke@sha256:… not found` | `docker inspect --format '{{index .RepoDigests 0}}'` returned the **upstream busybox docker.io** digest, not the `registry.nexus.lab` digest Harbor stored (Harbor re-stores the manifest — e.g. picking the amd64 entry from a multi-arch list — yielding a different digest) | Resolve the digest from **Harbor's API** (`GET …/repositories/smoke/artifacts` → `.digest`) and use it for both the scan and cosign. |
 | 7 | (security env) The first from-zero `security apply` aborts in the Vault OIDC overlay (rc=1) though every command works on replay | A first-run MemDB read-after-write race on a fresh Vault identity store returned a transient non-zero that `set -e` aborted on | `role-overlay-vault-oidc-registry.tf` drops `set -e` (all writes are idempotent) and gates on the **OIDC discovery endpoint** serving the issuer (retried), so a benign intermediate non-zero self-heals. |
 
-### §3.3 Datastore VRRP failover runbook (manual)
+### §3.3 Datastore VRRP failover (one-shot via nexus-cli; 0.L.4.1)
 
-A genuine datastore failover (stop `registry-pg-1`) moves the VIP to
-`registry-pg-2`, which promotes its PG (standby → primary) + Redis (replica →
-master); Harbor keeps serving (it talks to the VIP). **Recovery is not
-automatic** — the returned `registry-pg-1` must be re-seeded as the new standby
-(`registry-harbor.ps1 apply -Vars "enable_harbor_config=false,enable_registry_cluster_bootstrap=false"`
-re-runs the pg-replication overlay, which `pg_basebackup`s the standby afresh).
-This is why `smoke-0.L.4.ps1 -IncludeChaos` tests the *app*-node loss (cleanly
-reversible) and the datastore failover is a documented manual runbook.
+A genuine datastore failover moves the VIP `.119` to the peer, which promotes its
+PG (standby → primary) + Redis (replica → master); Harbor keeps serving (it talks
+to the VIP). **As of 0.L.4.1 (2026-07-08) recovery is automatic + self-healing** —
+run it as a one-shot from nexus-cli:
+
+```
+nexus failover-test cluster registry --direction registry-db --yes
+```
+
+The adapter stops keepalived on the VIP holder → the peer promotes → the adapter
+**fences + `pg_basebackup` re-seeds the demoted old primary as a streaming standby**
+(`/usr/local/sbin/nexus-registry-reseed.sh`, guarded so it can never wipe a live
+primary) → restarts keepalived (its `notify_backup demote.sh` re-points the old
+Redis to the new master + is a no-op reseed). No split-brain; re-run to fail back.
+The keepalived `demote.sh` also self-heals an *unattended* PG crash. Both blockers
+that made this a manual DR runbook before (the primary-only `pg_hba` + the
+Redis-only demote) are fixed in the overlay above. Live-verified 2026-07-08 (2 drills
+both directions GREEN); see nexus-cli `docs/verification/0.L.4.1-registry-db-failover-reseed.md`
++ handbook §3.6.2 playbook. `smoke-0.L.4.ps1 -IncludeChaos` still tests app-node loss
+(cleanly reversible) as the smoke-gate scenario.

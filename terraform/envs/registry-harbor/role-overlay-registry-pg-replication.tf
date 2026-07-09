@@ -9,12 +9,21 @@
  *   1. PRIMARY (registry-pg-1): conf.d drop-in (wal_level=replica, ssl) + pg_hba
  *      (replication over backplane + harbor over VMnet11 TLS) + roles (repluser,
  *      harbor) + the `registry` DB; Redis master (requirepass, bind 0.0.0.0).
- *   2. REPLICA (registry-pg-2): stop + wipe PGDATA + pg_basebackup -R from the
- *      primary's backplane IP + start as a hot standby; Redis replica of primary.
- *   3. keepalived on both (VRRP VIP .119, unicast, state BACKUP + nopreempt;
+ *   2. REPLICA (registry-pg-2): the NEXUS-REGISTRY-HBA block (so a PROMOTED standby
+ *      admits the Harbor DB user -- pg_hba lives in /etc, NOT PGDATA, so
+ *      pg_basebackup never carried it; this was the registry-db failover gap) + stop
+ *      + wipe PGDATA + pg_basebackup -R from the primary's backplane IP + start as a
+ *      hot standby; Redis replica of primary.
+ *   3. Fencing primitives on BOTH nodes (0.L.4.1 hardening -> makes the datastore
+ *      failover a real self-healing one-shot, RegistryAdapter --direction registry-db):
+ *        - /usr/local/sbin/nexus-registry-reseed.sh <src-backplane> : guarded
+ *          fence + pg_basebackup re-seed (REFUSE if it holds the VIP / is already a
+ *          streaming standby / the source is not a reachable primary).
+ *   4. keepalived on both (VRRP VIP .119, unicast, state BACKUP + nopreempt;
  *      notify_master promotes PG + promotes Redis to master; notify_backup demotes
- *      Redis to a replica of the peer).
- *   4. verify pg_stat_replication shows the standby streaming + VIP bound on one.
+ *      Redis to a replica of the peer AND re-seeds this (demoted) PG as a streaming
+ *      standby via the guarded helper -- closes the split-brain the old demote left).
+ *   5. verify pg_stat_replication shows the standby streaming + VIP bound on one.
  *
  * Hex KV passwords (openssl rand -hex) are inline-safe in SQL (no quoting traps).
  * All creds read on-node via the local Vault Agent token; never transit the host.
@@ -29,7 +38,7 @@ resource "null_resource" "registry_pg_replication" {
 
   triggers = {
     tls_pg_ids = join(",", [for k, r in null_resource.registry_tls : r.id if can(regex("registry-pg", k))])
-    pg_repl_v  = "1"
+    pg_repl_v  = "2" # 0.L.4.1: pg_hba on BOTH nodes + fence/re-seed helper + demote.sh PG re-attach
     ssh_user   = var.registry_node_user
   }
 
@@ -174,6 +183,19 @@ ssl_key_file = '/etc/nexus-registry-pg/tls/server.key'
 ssl_ca_file = '/etc/nexus-registry-pg/tls/ca.crt'
 EOF
 grep -q "include_dir = 'conf.d'" `$CONF/postgresql.conf || echo "include_dir = 'conf.d'" | sudo tee -a `$CONF/postgresql.conf >/dev/null
+# The NEXUS-REGISTRY-HBA block MUST exist on the REPLICA too: pg_hba.conf lives in
+# /etc (not PGDATA), so pg_basebackup never copies the primary's version. Without
+# it, a PROMOTED standby refuses the Harbor DB user -> Harbor's DB connection via
+# the VIP lands on a PG it cannot use. Idempotent + reloaded.
+if ! sudo grep -q 'NEXUS-REGISTRY-HBA' `$CONF/pg_hba.conf; then
+  sudo tee -a `$CONF/pg_hba.conf >/dev/null <<EOF
+# NEXUS-REGISTRY-HBA
+host    replication   repluser   192.168.10.0/24   scram-sha-256
+hostssl $harborDb     $harborUser 192.168.70.0/24  scram-sha-256
+hostssl all           postgres   192.168.70.0/24   scram-sha-256
+EOF
+  sudo -u postgres psql -tAc 'SELECT pg_reload_conf()' >/dev/null 2>&1 || true
+fi
 echo "$${primaryBp}:5432:replication:repluser:`$REPLPW" | sudo tee /var/lib/postgresql/.pgpass >/dev/null
 sudo chown postgres:postgres /var/lib/postgresql/.pgpass
 sudo chmod 0600 /var/lib/postgresql/.pgpass
@@ -218,6 +240,53 @@ echo REPLICA_OK
       if ($LASTEXITCODE -ne 0 -or $out -notmatch 'REPLICA_OK') { Write-Host $out.Trim(); throw "[registry-pg] replica setup failed (rc=$LASTEXITCODE)" }
 
       # ── 3. keepalived on both (VRRP VIP, state BACKUP + nopreempt) ──────
+      # nexus-registry-reseed.sh -- guarded fence + re-seed primitive (identical on
+      # both nodes; the source primary is passed as $1). Drives the adapter's
+      # `failover --direction registry-db` AND the demote.sh self-heal.
+      $reseed = @"
+#!/bin/bash
+# nexus-registry-reseed.sh <source_backplane_ip> -- fence + re-seed THIS node as a
+# fresh streaming standby of the current primary. Installed by the 0.L.4.1 fencing
+# hardening. Guarded so it can NEVER wipe the live primary.
+set -uo pipefail
+SRC="`$${1:-}"
+VIP="$vip"; KVREPL="$kvRepl"; KVSUPER="$kvSuper"; PGVER=17
+DATA="/var/lib/postgresql/`$PGVER/main"
+log(){ echo "[registry-reseed] `$(date -Is) `$*"; }
+[ -n "`$SRC" ] || { log "usage: nexus-registry-reseed.sh <source_backplane_ip>"; exit 2; }
+SRCMGMT="`$(echo "`$SRC" | sed 's/^192\.168\.10\./192.168.70./')"
+exec 9>/run/nexus-registry-reseed.lock || exit 0
+flock -n 9 || { log "another reseed in progress; skip"; exit 0; }
+# SAFETY 1: never re-seed the node that holds the datastore VIP (it IS the primary).
+if ip -4 -o addr show 2>/dev/null | grep -q "`$VIP/"; then log "REFUSE: this node holds VIP `$VIP (it is the primary)"; exit 3; fi
+export VAULT_ADDR="`$(grep -oP 'address\s*=\s*"\K[^"]+' /etc/vault-agent/00-base.hcl)"
+export VAULT_CACERT=/etc/vault-agent/ca-bundle.crt
+TOKEN="`$(sudo cat /var/run/nexus-vault-agent/token)"
+REPLPW="`$(VAULT_TOKEN=`$TOKEN /usr/local/bin/vault kv get -field=value `$KVREPL)"
+SUPERPW="`$(VAULT_TOKEN=`$TOKEN /usr/local/bin/vault kv get -field=value `$KVSUPER)"
+[ -n "`$REPLPW" ] || { log "ERROR: empty replication password from KV"; exit 4; }
+# SAFETY 2: the source must be reachable AND a primary (in_recovery=f).
+if ! /usr/lib/postgresql/`$PGVER/bin/pg_isready -q -h "`$SRC" -p 5432; then log "REFUSE: source `$SRC not accepting connections"; exit 5; fi
+SRCREC="`$(PGPASSWORD="`$SUPERPW" psql -h "`$SRCMGMT" -p 5432 -U postgres -d postgres -tAc 'SELECT pg_is_in_recovery()' 2>/dev/null | tr -d '[:space:]')"
+[ "`$SRCREC" = "f" ] || { log "REFUSE: source `$SRCMGMT is not a primary (pg_is_in_recovery=`$SRCREC)"; exit 6; }
+# SAFETY 3: already a healthy streaming standby? nothing to do (idempotent).
+if sudo test -f "`$DATA/standby.signal" && sudo -u postgres psql -tAc 'SELECT status FROM pg_stat_wal_receiver' 2>/dev/null | grep -qi streaming; then
+  log "already a streaming standby; nothing to do"; exit 0
+fi
+log "re-seeding as a standby of `$SRC ..."
+echo "*:*:replication:repluser:`$REPLPW" | sudo tee /var/lib/postgresql/.pgpass >/dev/null
+sudo chown postgres:postgres /var/lib/postgresql/.pgpass; sudo chmod 0600 /var/lib/postgresql/.pgpass
+sudo pg_ctlcluster `$PGVER main stop 2>/dev/null || sudo systemctl stop postgresql@`$PGVER-main || true
+sudo rm -rf "`$DATA"
+sudo install -d -m 0700 -o postgres -g postgres "`$DATA"
+sudo -u postgres env PGPASSWORD="`$REPLPW" pg_basebackup -h "`$SRC" -p 5432 -U repluser -D "`$DATA" -Fp -Xs -P -R
+sudo pg_ctlcluster `$PGVER main start 2>/dev/null || sudo systemctl start postgresql@`$PGVER-main
+sudo systemctl enable postgresql@`$PGVER-main >/dev/null 2>&1 || true
+for i in `$(seq 1 30); do sudo -u postgres psql -tAc 'SELECT pg_is_in_recovery()' 2>/dev/null | grep -qi t && break; sleep 2; done
+log "RESEED_OK"
+"@
+      $reseedB64 = [Convert]::ToBase64String([System.Text.UTF8Encoding]::new($false).GetBytes(($reseed -replace "`r`n","`n")))
+
       foreach ($n in @(@{ip=$primaryIp;src=$primaryIp;peer=$replicaIp;peerbp=$replicaBp;prio=110}, @{ip=$replicaIp;src=$replicaIp;peer=$primaryIp;peerbp=$primaryBp;prio=100})) {
         $promote = @"
 #!/bin/bash
@@ -233,9 +302,15 @@ RPW=`$(sudo cat /etc/nexus-registry-pg/redis-password 2>/dev/null)
         $demote = @"
 #!/bin/bash
 # nexus-registry-demote.sh -- this node is now BACKUP (lost the VIP).
-# Make its Redis a replica of the peer (the current VIP holder / new master).
+# 1. Make its Redis a replica of the peer (the current VIP holder / new master).
 RPW=`$(sudo cat /etc/nexus-registry-pg/redis-password 2>/dev/null)
 /usr/bin/redis-cli -a "`$RPW" --no-auth-warning replicaof $($n.peerbp) 6379 >/dev/null 2>&1 || true
+# 2. Re-seed THIS (demoted) PG as a streaming standby of the peer (the new primary)
+#    via the guarded helper -- closes the split-brain the old demote.sh left. Detached
+#    so it never blocks keepalived; the helper's guards make it a safe no-op unless this
+#    node is genuinely a stale primary that lost the VIP. notify_backup fires on a normal
+#    startup too, but then this node is already a streaming standby -> the helper refuses.
+nohup bash -c "sleep 6; /usr/local/sbin/nexus-registry-reseed.sh $($n.peerbp)" >> /var/log/nexus-registry-reseed.log 2>&1 &
 "@
         $promoteB64 = [Convert]::ToBase64String([System.Text.UTF8Encoding]::new($false).GetBytes(($promote -replace "`r`n","`n")))
         $demoteB64  = [Convert]::ToBase64String([System.Text.UTF8Encoding]::new($false).GetBytes(($demote  -replace "`r`n","`n")))
@@ -288,6 +363,8 @@ echo '$promoteB64' | base64 -d | sudo tee /etc/keepalived/nexus-registry-promote
 sudo chmod 0755 /etc/keepalived/nexus-registry-promote.sh
 echo '$demoteB64' | base64 -d | sudo tee /etc/keepalived/nexus-registry-demote.sh >/dev/null
 sudo chmod 0755 /etc/keepalived/nexus-registry-demote.sh
+echo '$reseedB64' | base64 -d | sudo tee /usr/local/sbin/nexus-registry-reseed.sh >/dev/null
+sudo chmod 0755 /usr/local/sbin/nexus-registry-reseed.sh
 echo '$kaB64' | base64 -d | sudo tee /etc/keepalived/keepalived.conf >/dev/null
 sudo systemctl enable keepalived >/dev/null 2>&1 || true
 sudo systemctl restart keepalived
@@ -337,7 +414,7 @@ echo KA_OK
       $sshUser = '${self.triggers.ssh_user}'
       $sshOpts = @('-o','ConnectTimeout=5','-o','BatchMode=yes','-o','StrictHostKeyChecking=no')
       foreach ($ip in @('192.168.70.117','192.168.70.118')) {
-        ssh @sshOpts "$sshUser@$ip" "sudo systemctl disable --now keepalived 2>/dev/null; sudo systemctl disable --now redis-server 2>/dev/null; sudo systemctl disable --now postgresql@17-main 2>/dev/null; sudo rm -f /etc/keepalived/keepalived.conf /etc/keepalived/nexus-registry-promote.sh /etc/keepalived/nexus-registry-demote.sh /etc/postgresql/17/main/conf.d/nexus-registry.conf /etc/redis/nexus-registry-redis.conf" 2>$null
+        ssh @sshOpts "$sshUser@$ip" "sudo systemctl disable --now keepalived 2>/dev/null; sudo systemctl disable --now redis-server 2>/dev/null; sudo systemctl disable --now postgresql@17-main 2>/dev/null; sudo rm -f /etc/keepalived/keepalived.conf /etc/keepalived/nexus-registry-promote.sh /etc/keepalived/nexus-registry-demote.sh /usr/local/sbin/nexus-registry-reseed.sh /etc/postgresql/17/main/conf.d/nexus-registry.conf /etc/redis/nexus-registry-redis.conf" 2>$null
       }
       exit 0
     PWSH

@@ -6,6 +6,25 @@ NexusPlatform sub-phase tags.
 
 ## [Unreleased]
 
+### Added — 0.L.4.1 registry-db datastore failover re-seed fencing (2026-07-08; for nexus-cli RegistryAdapter registry-db failover)
+- **`role-overlay-registry-pg-replication.tf` (trigger `pg_repl_v` 1→2)** — makes the datastore VRRP
+  cutover of `.119` a SAFE self-healing one-shot (it re-mastered Redis but left the demoted PG a second
+  primary → split-brain). Three changes, mirroring the lakehouse 0.L.2.1 iceberg-pg fencing:
+  - **`NEXUS-REGISTRY-HBA` block now written on the REPLICA too** (was primary-only) — a *promoted*
+    standby now admits the Harbor DB user (`pg_hba.conf` is in `/etc`, not `PGDATA`, so `pg_basebackup`
+    never carried it), reloaded.
+  - **`/usr/local/sbin/nexus-registry-reseed.sh <src-backplane>`** on both nodes — a guarded fence +
+    `pg_basebackup -R` re-seed (refuses if the node holds the VIP / the source isn't a primary / it is
+    already a streaming standby).
+  - **`demote.sh` (keepalived notify_backup)** now re-points Redis **and** runs the guarded reseed
+    (detached) → the demoted old primary re-attaches as a streaming standby automatically.
+- **Live-applied 2026-07-08** via `terraform apply -target=null_resource.registry_pg_replication`
+  (1 replaced). The apply also **fixed a pre-existing split-brain** (both nodes primary; the VIP was on
+  pg-2 which lacked the HBA block; both held identical Harbor data — 1 project / 2 artifacts — so the
+  re-seed was loss-free) → 1 primary + 1 streaming standby. nexus-cli then drove **2 failover drills both
+  directions all GREEN** (no split-brain; Redis re-attached; the `harbor` role admitted over TLS on the
+  promoted node). See nexus-cli `docs/verification/0.L.4.1-registry-db-failover-reseed.md`.
+
 ### Changed — 2026-06-26 — v0.8.5 cold-rebuild (CA rollover to the new Vault root)
 
 > The registry tier was re-certed to the **new** Vault root via a from-zero
