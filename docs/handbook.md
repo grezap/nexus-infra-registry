@@ -8,6 +8,9 @@ document. Topology + rationale: [ADR-0036](https://github.com/grezap/nexus-platf
 > Coverage: **0.L.4 (Harbor HA)** — 2 stateless Harbor app nodes (round-robin
 > DNS) + a dedicated PostgreSQL 17 + Redis master-replica HA datastore
 > (keepalived VRRP VIP); MinIO S3 blobs; Trivy + cosign; Vault OIDC SSO.
+>
+> **CA rollover (2026-07-04/05):** this tier is on the new Vault root — it was
+> cold-rebuilt onto the v0.8.1-greenfield Vault PKI root (see CHANGELOG).
 
 ---
 
